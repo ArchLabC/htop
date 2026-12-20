@@ -8,6 +8,7 @@ in the source distribution for its full text.
 */
 
 #include "InfoScreen.h"
+#include "ListItem.h"
 #include "Machine.h"
 #include "Object.h"
 #include "Process.h"
@@ -25,6 +26,17 @@ typedef struct DetailsScreen_ {
 } DetailsScreen;
 
 extern const InfoScreenClass DetailsScreen_class;
+
+typedef struct DetailsScreenItem_ {
+   ListItem super;
+   DetailsScreen* screen;
+
+   bool isDynamicColumn;
+   int staticColumnKey;
+   ht_key_t dynamicColumnKey;
+} DetailsScreenItem;
+
+extern const ObjectClass DetailsScreenItem_class;
 
 DetailsScreen* DetailsScreen_new(const Process* process, Machine* host, bool pauseUpdates);
 

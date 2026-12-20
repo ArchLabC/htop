@@ -5,6 +5,9 @@ Released under the GNU GPLv2+, see the COPYING file
 in the source distribution for its full text.
 */
 
+#include "CRT.h"
+#include "InfoScreen.h"
+#include "Vector.h"
 #include "config.h" // IWYU pragma: keep
 
 #include "DetailsScreen.h"
@@ -13,6 +16,7 @@ in the source distribution for its full text.
 #include <stdint.h>
 
 #include "DynamicColumn.h"
+#include "ListItem.h"
 #include "Object.h"
 #include "Platform.h"
 #include "Process.h"
@@ -20,6 +24,45 @@ in the source distribution for its full text.
 #include "RichString.h"
 #include "Settings.h"
 #include "XUtils.h"
+
+static void DetailsScreenItem_init(DetailsScreenItem* this, DetailsScreen* screen) {
+   ListItem_init((ListItem*) this, "", 0);
+   this->screen = screen;
+}
+
+static void DetailsScreenItem_display(const Object* cast, RichString* out) {
+   const DetailsScreenItem* this = (const DetailsScreenItem*) cast;
+   const Process* process = this->screen->super.process;
+
+   const Row* row = (const Row*) process;
+   if (this->isDynamicColumn) {
+      As_Row(row)->writeField(row, out, this->dynamicColumnKey);
+   } else {
+      switch (this->staticColumnKey) {
+         case COMM: {
+            RichString_writeAscii(out, CRT_colors[DEFAULT_COLOR], this->screen->commandString);
+            break;
+         }
+         case USER:
+            if (process->user) {
+               RichString_writeAscii(out, CRT_colors[DEFAULT_COLOR], process->user);
+            } else {
+               char* uidString;
+               xAsprintf(&uidString, "%d", process->st_uid);
+               RichString_writeAscii(out, CRT_colors[DEFAULT_COLOR], uidString);
+               free(uidString);
+            }
+            break;
+         default:
+            As_Row(row)->writeField(row, out, this->staticColumnKey);
+      }
+   }
+}
+
+const ObjectClass DetailsScreenItem_class = {
+   .extends = Class(ListItem),
+   .display = DetailsScreenItem_display,
+};
 
 static void checkDynamicNameWidth(ht_key_t ATTR_UNUSED key, void* value, void* maxToUpdate) {
    size_t* result = maxToUpdate;
@@ -50,6 +93,24 @@ static int computeStatisticNameWidth(const Machine* host) {
    return (int) max;
 }
 
+static void addDynamicColumnPanelItems(ht_key_t key, void* ATTR_UNUSED value, void* castDetailsScreen) {
+   DetailsScreen* screen = castDetailsScreen;
+   Panel* panel = screen->super.display;
+
+   DetailsScreenItem* this = AllocThis(DetailsScreenItem);
+   DetailsScreenItem_init(this, screen);
+   this->dynamicColumnKey = key;
+   this->isDynamicColumn = true;
+
+   Panel_add(panel, (Object *) this);
+}
+
+static const char* const DetailsScreenFunctions[] = {"Search ", "Filter ", "Refresh", "Done   ", NULL};
+
+static const char* const DetailsScreenKeys[] = {"F3", "F4", "F5", "Esc"};
+
+static const int DetailsScreenEvents[] = {KEY_F(3), KEY_F(4), KEY_F(5), 27};
+
 DetailsScreen* DetailsScreen_new(const Process* process, Machine* host, bool pauseUpdates) {
    DetailsScreen* this = AllocThis(DetailsScreen);
    this->host = host;
@@ -67,7 +128,35 @@ DetailsScreen* DetailsScreen_new(const Process* process, Machine* host, bool pau
    char* headerBuffer;
    xAsprintf(&headerBuffer, "%*s VALUE", this->statsWidth, "STATISTIC");
    InfoScreen_init(&this->super, process, NULL, LINES - 2, headerBuffer);
+
+   // Need to re-create the panel so we can use the overridden .display function
+   Panel_delete((Object *) this->super.display);
+   FunctionBar* bar = FunctionBar_new(DetailsScreenFunctions, DetailsScreenKeys, DetailsScreenEvents);
+   this->super.display = Panel_new(0, 1, COLS, LINES - 2, Class(DetailsScreenItem), false, bar);
+
+   IncSet_delete(this->super.inc);
+   this->super.inc = IncSet_new(bar);
+
+   Vector_delete(this->super.lines);
+   this->super.lines = Vector_new(Vector_type(this->super.display->items), true, VECTOR_DEFAULT_SIZE);
+
+   Panel_setHeader(this->super.display, headerBuffer);
    free(headerBuffer);
+
+   for (int i = 1; i < LAST_PROCESSFIELD; i++) {
+      if (!Process_fields[i].name)
+         continue;
+
+      // FIX: Currently fails an assertion in Panel_add, I suspect because these are not ListItems anymore
+      DetailsScreenItem* field = AllocThis(DetailsScreenItem);
+      DetailsScreenItem_init(field, this);
+      field->isDynamicColumn = false;
+      field->staticColumnKey = i;
+      Panel_add(this->super.display, (Object*) field);
+   }
+
+   Hashtable_foreach(this->host->settings->dynamicColumns, addDynamicColumnPanelItems, this);
+
    return this;
 }
 
@@ -80,52 +169,6 @@ void DetailsScreen_delete(Object* this) {
 static void DetailsScreen_draw(InfoScreen* super) {
    DetailsScreen* this = (DetailsScreen*) super;
    InfoScreen_drawTitled(super, "Details of process %d - %s", this->pid, this->commandString);
-}
-
-static char* duplicateRichStringToChar(const RichString* in) {
-   size_t richStringIndex = 0;
-   while (RichString_getCharVal(*in, richStringIndex) == ' ')
-      richStringIndex++;
-
-   size_t bufferLength = (RichString_size(in) - richStringIndex + 1);
-   #ifdef HAVE_LIBNCURSESW
-   bufferLength *= MB_LEN_MAX;
-   #endif
-   char* buffer = xCalloc((bufferLength + 1), sizeof(char));
-
-   for (size_t i = 0; i < bufferLength; i++) {
-      #ifdef HAVE_LIBNCURSESW
-      size_t offset = wctomb(&buffer[i], RichString_getCharVal(*in, richStringIndex));
-      i += offset - 1;
-      #else
-      buffer[i] = RichString_getCharVal(*in, richStringIndex);
-      #endif
-      richStringIndex++;
-   }
-   return buffer;
-}
-
-static void addStatistic(InfoScreen* super, const char* name, const char* result) {
-   DetailsScreen* this = (DetailsScreen*) super;
-
-   char* entry = NULL;
-   xAsprintf(&entry, "%*s %s", this->statsWidth, name, result);
-   InfoScreen_addLine(super, entry);
-   free(entry);
-}
-
-static void addDynamicColumn(ht_key_t key, void* value, void* infoScreen) {
-   InfoScreen* super = infoScreen;
-   DynamicColumn* column = value;
-   const char* label = column->heading ? column->heading : column->name;
-   RichString_begin(item);
-
-   DynamicColumn_writeField(super->process, &item, key);
-   char* extractedString = duplicateRichStringToChar(&item);
-   addStatistic(super, label, extractedString);
-
-   free(extractedString);
-   RichString_delete(&item);
 }
 
 static void DetailsScreen_scan(InfoScreen* super) {
@@ -157,40 +200,6 @@ static void DetailsScreen_scan(InfoScreen* super) {
    this->commandString = xStrdup(Process_getCommand(super->process));
    String_stripControlChars(this->commandString);
 
-   RichString_begin(item);
-
-   const Row* row = (const Row*) super->process;
-   for (int i = 1; i < LAST_PROCESSFIELD; i++) {
-      if (!Process_fields[i].name)
-         continue;
-
-      switch (i) {
-         case COMM: {
-            addStatistic(super, Process_fields[i].name, this->commandString);
-            break;
-         }
-         case USER:
-            if (super->process->user) {
-               addStatistic(super, Process_fields[i].name, super->process->user);
-            } else {
-               char* uidString;
-               xAsprintf(&uidString, "%d", super->process->st_uid);
-               addStatistic(super, Process_fields[i].name, uidString);
-               free(uidString);
-            }
-            break;
-         default:
-            As_Row(row)->writeField(row, &item, i);
-            char* extractedString = duplicateRichStringToChar(&item);
-            addStatistic(super, Process_fields[i].name, extractedString);
-            free(extractedString);
-            RichString_rewind(&item, RichString_size(&item));
-      }
-   }
-
-   Hashtable_foreach(this->host->settings->dynamicColumns, addDynamicColumn, super);
-
-   RichString_delete(&item);
    Vector_insertionSort(super->lines);
    Vector_insertionSort(panel->items);
    Panel_setSelected(panel, idx);
